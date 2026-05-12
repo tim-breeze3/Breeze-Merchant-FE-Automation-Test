@@ -1,31 +1,71 @@
 // lib/runner.ts
 //
-// Core test execution engine.
-// Connects to Browserless via WebSocket, runs each Playwright test,
-// starts/stops recording per test, then uploads .webm to Google Drive.
+// Pure UI test runner — Scenario A.
 //
-// SSE events are emitted via the `emit` callback so the API route
-// can stream them to the frontend in real time.
+// The merchant's app handles all Breeze API calls (creating payment pages,
+// loading the iframe, etc). This runner simply:
+//   1. Navigates to the merchant's checkout URL
+//   2. Waits for the Breeze payment iframe to appear
+//   3. Fills card details and submits
+//   4. Asserts the merchant UI shows the expected outcome
+//   5. Records via Browserless and uploads .webm to Google Drive
+//
+// No BREEZE_API_KEY needed or used.
 
 import { chromium } from 'playwright-core';
 import { v4 as uuidv4 } from 'uuid';
-import { breezeApi } from './breeze-api';
 import { getOrCreateRunFolder, uploadRecording } from './drive';
 import type { RunConfig, RunResult, TestResult, SSEEvent, TestDefinition } from './types';
 import { ALL_TESTS } from './types';
 
-// ── Test cards ────────────────────────────────────────────────────────────────
+// ── Sandbox test cards (Breeze docs) ─────────────────────────────────────────
 const CARDS = {
-  visaSuccessUS:  { number: '4000020000000000', cvv: '123', expiry: '12/29', zip: '10001' },
-  visaFailedGB:   { number: '4242424242424242', cvv: '123', expiry: '12/29', zip: '10001' },
-  mc3ds:          { number: '5385308360135181', cvv: '123', expiry: '12/29', zip: '10001' },
-  visa3ds:        { number: '4242424242424242', cvv: '123', expiry: '12/29', zip: '10001' },
-  payoutVisa:     { number: '4000 0566 5566 5556' },
-};
+  // Pay-in
+  visaSuccessUS:   { number: '4000020000000000', cvv: '123', expiry: '12/29', zip: '10001' },
+  visaDeclinedES:  { number: '4539467987109256', cvv: '123', expiry: '12/29', zip: '10001' },
+  visaDebitGB:     { number: '4659105569051157', cvv: '123', expiry: '12/29', zip: '10001' },
+  visaPrepaid:     { number: '4000148147058142', cvv: '123', expiry: '12/29', zip: '10001' },
+  // 3DS
+  mc3dsUS:         { number: '5385308360135181', cvv: '123', expiry: '12/29', zip: '10001' },
+  amex3dsUS:       { number: '372688581899681',  cvv: '1234', expiry: '12/29', zip: '10001' },
+  mcFR3ds:         { number: '5137210000000158', cvv: '123', expiry: '12/29', zip: '10001' },
+  // Payout — single card for all payout tests
+  payoutVisa:      { number: '4000 0566 5566 5556' },
+} as const;
+
 const THREE_DS_PASSWORD = 'Checkout1!';
 
-// ── Browserless connection ────────────────────────────────────────────────────
-function browserlessEndpoint(record: boolean): string {
+// ── Selectors ─────────────────────────────────────────────────────────────────
+// These target elements inside the Breeze payment iframe.
+// Override via env vars if needed for a specific integration.
+const SEL = {
+  // The Breeze iframe itself (inside merchant page)
+  iframe: process.env.BREEZE_IFRAME_SELECTOR ?? 'iframe[src*="breeze"]',
+
+  // Fields inside the Breeze iframe
+  cardNumber: '[data-testid="card-number"], input[name="cardNumber"], input[placeholder*="card" i], input[placeholder*="1234" i]',
+  expiry:     '[data-testid="expiry"], input[name="expiry"], input[placeholder*="MM" i], input[placeholder*="expir" i]',
+  cvv:        '[data-testid="cvv"], [data-testid="cvc"], input[name="cvv"], input[name="cvc"], input[placeholder*="CVV" i]',
+  zip:        '[data-testid="zip"], input[name="zip"], input[name="postalCode"], input[placeholder*="zip" i]',
+  submit:     '[data-testid="pay-button"], [data-testid="submit"], button[type="submit"]',
+
+  // 3DS simulator iframe + password field
+  threeds:     'iframe[src*="3ds"], iframe[src*="simulator"], iframe[src*="challenge"]',
+  threedsPass: 'input[type="password"], input[name="password"]',
+
+  // Outcomes on the MERCHANT page (after iframe interaction)
+  // These are intentionally broad — the merchant app decides what to show.
+  // Override via BREEZE_SUCCESS_SELECTOR / BREEZE_FAILURE_SELECTOR in .env
+  success: process.env.BREEZE_SUCCESS_SELECTOR
+    ?? 'text=/payment successful|thank you|order confirmed|success/i',
+  failure: process.env.BREEZE_FAILURE_SELECTOR
+    ?? 'text=/payment failed|declined|error/i',
+  payoutDone: process.env.BREEZE_PAYOUT_SELECTOR
+    ?? 'text=/payout complete|withdrawal successful|funds sent|success/i',
+};
+
+// ── Browserless ───────────────────────────────────────────────────────────────
+function browserlessWsEndpoint(record: boolean): string {
   const token = process.env.BROWSERLESS_TOKEN;
   if (!token) throw new Error('BROWSERLESS_TOKEN is not set');
   const params = [`token=${token}`, 'headless=false', 'stealth'];
@@ -33,92 +73,76 @@ function browserlessEndpoint(record: boolean): string {
   return `wss://production-sfo.browserless.io?${params.join('&')}`;
 }
 
-// ── Iframe selectors (Breeze payment form) ────────────────────────────────────
-const SEL = {
-  iframe:     'iframe[src*="breeze"]',
-  cardNumber: '[data-testid="card-number"], input[name="cardNumber"], input[placeholder*="card" i]',
-  expiry:     '[data-testid="expiry"], input[name="expiry"], input[placeholder*="MM" i]',
-  cvv:        '[data-testid="cvv"], input[name="cvv"], input[name="cvc"], input[placeholder*="CVV" i]',
-  zip:        '[data-testid="zip"], input[name="zip"], input[name="postalCode"]',
-  submit:     '[data-testid="pay-button"], button[type="submit"]',
-  success:    'text=/payment successful|thank you|order confirmed/i',
-  failure:    'text=/payment failed/i',
-  expired:    'text=/expired|session expired/i',
-  threeds:    'iframe[src*="3ds"], iframe[src*="simulator"]',
-  threedsPass:'input[type="password"], input[name="password"]',
-};
-
+// ── Utilities ─────────────────────────────────────────────────────────────────
 function today(): string {
-  return new Date().toISOString().split('T')[0]; // "2026-05-11"
+  return new Date().toISOString().split('T')[0];
 }
 
 function timeLabel(): string {
   const d = new Date();
-  return `${String(d.getHours()).padStart(2,'0')}h${String(d.getMinutes()).padStart(2,'0')}m`;
+  return `${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}m`;
 }
 
 function getTests(suite: string): TestDefinition[] {
-  if (suite === 'all') return ALL_TESTS;
-  return ALL_TESTS.filter(t => t.suite === suite);
+  return suite === 'all' ? ALL_TESTS : ALL_TESTS.filter(t => t.suite === suite);
 }
 
-// ── Main runner ───────────────────────────────────────────────────────────────
+// ── Main entry point ──────────────────────────────────────────────────────────
 export async function runTests(
   config: RunConfig,
   emit: (event: SSEEvent) => void,
 ): Promise<RunResult> {
-  const runId = uuidv4();
+  const runId     = uuidv4();
   const startedAt = new Date().toISOString();
-  const tests = getTests(config.suite);
-  const results: TestResult[] = [];
+  const tests     = getTests(config.suite);
+  const results:  TestResult[] = [];
   let passed = 0;
   let failed = 0;
 
   emit({ type: 'run_start', runId, total: tests.length });
-  emit({ type: 'log', message: `Run ${runId} starting`, level: 'info' });
-  emit({ type: 'log', message: `Target: ${config.appUrl}`, level: 'info' });
+  emit({ type: 'log', message: `Run ${runId}`, level: 'info' });
+  emit({ type: 'log', message: `Checkout URL : ${config.appUrl}`, level: 'info' });
+  if (config.payoutUrl) {
+    emit({ type: 'log', message: `Payout URL  : ${config.payoutUrl}`, level: 'info' });
+  }
   emit({ type: 'log', message: `Suite: ${config.suite} · ${tests.length} tests`, level: 'dim' });
+  emit({ type: 'log', message: `Recording: ${config.videoMode}`, level: 'dim' });
 
-  // Create the dated Drive folder once per run
+  // ── Create Google Drive folder for this run ───────────────────────────────
   const shouldRecord = config.videoMode !== 'off';
-  let runFolderId = '';
+  let runFolderId    = '';
   let driveFolderLink = '';
 
   if (shouldRecord) {
     try {
-      emit({ type: 'log', message: 'Creating Google Drive folder for this run…', level: 'dim' });
+      emit({ type: 'log', message: 'Creating Drive folder…', level: 'dim' });
       const folder = await getOrCreateRunFolder(today());
-      runFolderId = folder.folderId;
+      runFolderId     = folder.folderId;
       driveFolderLink = folder.folderLink;
-      emit({ type: 'log', message: `Drive folder ready: ${driveFolderLink}`, level: 'pass' });
+      emit({ type: 'log', message: `Drive folder ready ✓`, level: 'pass' });
     } catch (e) {
       emit({ type: 'log', message: `Drive setup failed: ${(e as Error).message}`, level: 'warn' });
     }
   }
 
-  // Connect to Browserless
-  emit({ type: 'log', message: 'Connecting to Browserless…', level: 'info' });
-  const browser = await chromium.connectOverCDP(browserlessEndpoint(shouldRecord));
-  const context = browser.contexts()[0];
-  const page = context.pages()[0];
+  // ── Connect to Browserless ────────────────────────────────────────────────
+  emit({ type: 'log', message: 'Connecting to Browserless…', level: 'dim' });
+  const browser  = await chromium.connectOverCDP(browserlessWsEndpoint(shouldRecord));
+  const context  = browser.contexts()[0];
+  const page     = context.pages()[0];
   await page.setViewportSize({ width: 1280, height: 720 });
-
   emit({ type: 'log', message: 'Browser connected ✓', level: 'pass' });
 
-  // ── Optional: site login ──────────────────────────────────────────────────
+  // ── Optional login ────────────────────────────────────────────────────────
   if (config.siteUser && config.sitePassword) {
-    emit({ type: 'log', message: `Auth: logging in as ${config.siteUser}…`, level: 'info' });
-    const loginUrl = process.env.LOGIN_URL ?? `${config.appUrl}/login`;
-    await page.goto(loginUrl);
-    await page.waitForSelector(
-      process.env.LOGIN_USER_SELECTOR ?? 'input[type="email"], input[name="email"]',
-      { timeout: 10_000 },
-    );
-    await page.locator(process.env.LOGIN_USER_SELECTOR ?? 'input[type="email"]').first().fill(config.siteUser);
+    emit({ type: 'log', message: `Logging in as ${config.siteUser}…`, level: 'info' });
+    const loginUrl = process.env.LOGIN_URL ?? `${config.appUrl.replace(/\/[^/]*$/, '')}/login`;
+    await page.goto(loginUrl, { waitUntil: 'networkidle' });
+    await page.locator(process.env.LOGIN_USER_SELECTOR ?? 'input[type="email"], input[name="email"]').first().fill(config.siteUser);
     await page.locator(process.env.LOGIN_PASS_SELECTOR ?? 'input[type="password"]').fill(config.sitePassword);
     await page.locator(process.env.LOGIN_SUBMIT_SELECTOR ?? 'button[type="submit"]').click();
-    await page.waitForURL((url) => !url.toString().match(/login|signin/), { timeout: 15_000 });
-    emit({ type: 'log', message: 'Login successful — session saved ✓', level: 'pass' });
+    await page.waitForURL(url => !url.toString().match(/login|signin/i), { timeout: 15_000 });
+    emit({ type: 'log', message: 'Login successful ✓', level: 'pass' });
   }
 
   // ── Run each test ─────────────────────────────────────────────────────────
@@ -131,262 +155,247 @@ export async function runTests(
     let recording = false;
 
     try {
-      // Start recording for this test
+      // Start per-test recording
       if (shouldRecord) {
         cdpSession = await context.newCDPSession(page);
         await cdpSession.send('Browserless.startRecording');
         recording = true;
-        emit({ type: 'log', testId: test.id, message: '  → recording started', level: 'dim' });
       }
 
-      // ── Execute the test scenario ─────────────────────────────────────────
-      await runTestScenario(test.id, test.suite, config.appUrl, page, context, emit);
+      // Run the scenario
+      await runScenario({ test, config, page, emit });
 
       const durationMs = Date.now() - testStart;
-      emit({ type: 'log', testId: test.id, message: `  ✓ PASSED (${(durationMs/1000).toFixed(1)}s)`, level: 'pass' });
+      emit({ type: 'log', testId: test.id, message: `  ✓ PASSED (${(durationMs / 1000).toFixed(1)}s)`, level: 'pass' });
 
-      // Stop recording and upload to Drive
-      let driveLink: string | undefined;
-      let driveFileId: string | undefined;
+      // Stop recording + upload
+      const { driveLink, driveFileId } = await stopAndUpload({
+        recording, cdpSession, runFolderId, page,
+        filename: `${test.id}-${slugify(test.name)}-${timeLabel()}.webm`,
+        emit, testId: test.id,
+      });
 
-      if (recording && cdpSession && runFolderId) {
-        const response = await cdpSession.send('Browserless.stopRecording') as { value: string };
-        const videoBuffer = Buffer.from(response.value, 'binary');
-        const filename = `${test.id}-${test.name.replace(/[^a-z0-9]/gi, '-').toLowerCase()}-${timeLabel()}.webm`;
-
-        emit({ type: 'log', testId: test.id, message: `  → uploading ${(videoBuffer.length / 1024 / 1024).toFixed(1)} MB to Drive…`, level: 'dim' });
-
-        const upload = await uploadRecording({ buffer: videoBuffer, filename, folderId: runFolderId });
-        driveLink = upload.webViewLink;
-        driveFileId = upload.fileId;
-        emit({ type: 'log', testId: test.id, message: `  → saved to Drive ✓`, level: 'pass' });
-      }
-
-      const result: TestResult = {
-        id: test.id, name: test.name, tag: test.tag,
-        status: 'pass', durationMs, driveLink, driveFileId,
-      };
-      results.push(result);
+      results.push({ id: test.id, name: test.name, tag: test.tag, status: 'pass', durationMs, driveLink, driveFileId });
       passed++;
-      emit({ type: 'test_end', result });
+      emit({ type: 'test_end', result: results[results.length - 1] });
 
     } catch (err) {
       const durationMs = Date.now() - testStart;
-      const error = (err as Error).message;
+      const error      = (err as Error).message;
       emit({ type: 'log', testId: test.id, message: `  ✕ FAILED: ${error}`, level: 'fail' });
 
-      // Still save the recording on failure (most useful for debugging)
-      let driveLink: string | undefined;
-      let driveFileId: string | undefined;
+      // Always save failure recordings — they're the most useful
+      const { driveLink, driveFileId } = await stopAndUpload({
+        recording, cdpSession, runFolderId, page,
+        filename: `FAILED-${test.id}-${slugify(test.name)}-${timeLabel()}.webm`,
+        emit, testId: test.id,
+      });
 
-      if (recording && cdpSession && runFolderId && config.videoMode !== 'off') {
-        try {
-          const response = await cdpSession.send('Browserless.stopRecording') as { value: string };
-          const videoBuffer = Buffer.from(response.value, 'binary');
-          const filename = `FAILED-${test.id}-${test.name.replace(/[^a-z0-9]/gi, '-').toLowerCase()}-${timeLabel()}.webm`;
-          const upload = await uploadRecording({ buffer: videoBuffer, filename, folderId: runFolderId });
-          driveLink = upload.webViewLink;
-          driveFileId = upload.fileId;
-          emit({ type: 'log', testId: test.id, message: `  → failure recording saved to Drive`, level: 'warn' });
-        } catch { /* recording cleanup failure — non-fatal */ }
-      }
-
-      const result: TestResult = {
-        id: test.id, name: test.name, tag: test.tag,
-        status: 'fail', durationMs, error, driveLink, driveFileId,
-      };
-      results.push(result);
+      results.push({ id: test.id, name: test.name, tag: test.tag, status: 'fail', durationMs, error, driveLink, driveFileId });
       failed++;
-      emit({ type: 'test_end', result });
+      emit({ type: 'test_end', result: results[results.length - 1] });
     }
+
+    // Small gap between tests so the merchant page can fully reset
+    await page.waitForTimeout(800);
   }
 
   await browser.close();
 
   const completedAt = new Date().toISOString();
-  const totalMs = new Date(completedAt).getTime() - new Date(startedAt).getTime();
+  const totalMs     = Date.now() - new Date(startedAt).getTime();
 
   const summary: RunResult = {
     runId, status: 'complete', config, results,
     startedAt, completedAt, totalMs, passed, failed, driveFolderLink,
   };
 
-  emit({ type: 'log', message: `Run complete: ${passed}/${tests.length} passed in ${(totalMs/1000).toFixed(1)}s`, level: passed === tests.length ? 'pass' : 'fail' });
+  emit({ type: 'log', message: `Finished: ${passed}/${tests.length} passed in ${(totalMs / 1000).toFixed(1)}s`, level: passed === tests.length ? 'pass' : 'fail' });
   if (driveFolderLink) {
-    emit({ type: 'log', message: `All recordings: ${driveFolderLink}`, level: 'info' });
+    emit({ type: 'log', message: `Recordings: ${driveFolderLink}`, level: 'info' });
   }
   emit({ type: 'run_end', summary });
-
   return summary;
 }
 
 // ── Individual test scenarios ─────────────────────────────────────────────────
-async function runTestScenario(
-  testId: string,
-  suite: string,
-  appUrl: string,
-  page: import('playwright-core').Page,
-  context: import('playwright-core').BrowserContext,
-  emit: (e: SSEEvent) => void,
-): Promise<void> {
-  const log = (msg: string, level: SSEEvent extends { type: 'log' } ? SSEEvent['level'] : never = 'dim') =>
-    emit({ type: 'log', testId, message: msg, level });
+// Every scenario:
+//   1. Navigates to the merchant URL (already has Breeze iframe loaded by merchant backend)
+//   2. Waits for the Breeze iframe to be ready
+//   3. Fills the card and submits
+//   4. Asserts the merchant page shows the right outcome
 
-  switch (testId) {
-    // ── t1: Visa success ────────────────────────────────────────────────────
+async function runScenario(opts: {
+  test: TestDefinition;
+  config: RunConfig;
+  page: import('playwright-core').Page;
+  emit: (e: SSEEvent) => void;
+}): Promise<void> {
+  const { test, config, page, emit } = opts;
+  const log = (msg: string, level: SSEEvent extends { type: 'log' } ? SSEEvent['level'] : never = 'dim') =>
+    emit({ type: 'log', testId: test.id, message: msg, level });
+
+  // Payout tests go to a different URL if configured
+  const url = test.suite === 'payout'
+    ? (config.payoutUrl ?? config.appUrl)
+    : config.appUrl;
+
+  log(`  → navigating to ${url}`);
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+  switch (test.id) {
+
+    // ── Payin: Visa success ─────────────────────────────────────────────────
     case 't1': {
-      const { id: pageId, clientSecret } = await breezeApi.createPaymentPage({
-        amount: 5000, currency: 'USD', clientReferenceId: `bot-t1-${Date.now()}`,
-      });
-      log(`  → created payment page ${pageId}`);
-      await page.goto(`${appUrl}?pageId=${pageId}&clientSecret=${clientSecret}`);
+      log('  → waiting for Breeze iframe…');
       await fillBreezeCard(page, CARDS.visaSuccessUS, log);
       await page.waitForSelector(SEL.success, { timeout: 20_000 });
-      const status = await breezeApi.getPaymentPageStatus(pageId);
-      if (status !== 'PAID') throw new Error(`Expected PAID, got ${status}`);
+      log('  ✓ success state visible on merchant page', 'pass');
       break;
     }
 
-    // ── t2: Visa fail ───────────────────────────────────────────────────────
+    // ── Payin: Visa declined ────────────────────────────────────────────────
     case 't2': {
-      const { id: pageId, clientSecret } = await breezeApi.createPaymentPage({
-        amount: 101, currency: 'USD', clientReferenceId: `bot-t2-${Date.now()}`,
-      });
-      await page.goto(`${appUrl}?pageId=${pageId}&clientSecret=${clientSecret}`);
-      await fillBreezeCard(page, CARDS.visaFailedGB, log);
-      const frame = page.frameLocator(SEL.iframe);
-      await frame.locator(SEL.failure).waitFor({ timeout: 15_000 });
-      log('  ✓ error message visible: "Payment failed…"', 'pass');
+      await fillBreezeCard(page, CARDS.visaDeclinedES, log);
+      // Failure message appears inside the Breeze iframe itself
+      const iframeFailure = page.frameLocator(SEL.iframe).getByText(/payment failed|declined/i);
+      await iframeFailure.waitFor({ timeout: 15_000 });
+      log('  ✓ decline message visible in iframe', 'pass');
       break;
     }
 
-    // ── t3: Mastercard 3DS ──────────────────────────────────────────────────
+    // ── Payin: Visa GB debit success ────────────────────────────────────────
     case 't3': {
-      const { id: pageId, clientSecret } = await breezeApi.createPaymentPage({
-        amount: 5000, currency: 'USD', clientReferenceId: `bot-t3-${Date.now()}`,
-      });
-      await page.goto(`${appUrl}?pageId=${pageId}&clientSecret=${clientSecret}`);
-      await fillBreezeCard(page, CARDS.mc3ds, log);
+      await fillBreezeCard(page, CARDS.visaDebitGB, log);
+      await page.waitForSelector(SEL.success, { timeout: 20_000 });
+      log('  ✓ success state visible', 'pass');
+      break;
+    }
+
+    // ── Payin: Visa prepaid declined ────────────────────────────────────────
+    case 't4': {
+      await fillBreezeCard(page, CARDS.visaPrepaid, log);
+      const iframeFailure = page.frameLocator(SEL.iframe).getByText(/payment failed|declined/i);
+      await iframeFailure.waitFor({ timeout: 15_000 });
+      log('  ✓ decline message visible in iframe', 'pass');
+      break;
+    }
+
+    // ── 3DS: Mastercard US ──────────────────────────────────────────────────
+    case 't5': {
+      await fillBreezeCard(page, CARDS.mc3dsUS, log);
       await complete3DS(page, log);
       await page.waitForSelector(SEL.success, { timeout: 30_000 });
+      log('  ✓ success after 3DS', 'pass');
       break;
     }
 
-    // ── t4: Visa 3DS ────────────────────────────────────────────────────────
-    case 't4': {
-      const { id: pageId, clientSecret } = await breezeApi.createPaymentPage({
-        amount: 5000, currency: 'USD', clientReferenceId: `bot-t4-${Date.now()}`,
-      });
-      await page.goto(`${appUrl}?pageId=${pageId}&clientSecret=${clientSecret}`);
-      await fillBreezeCard(page, CARDS.visa3ds, log);
-      try { await complete3DS(page, log); } catch { /* 3DS may not trigger */ }
-      await page.waitForSelector(SEL.success, { timeout: 30_000 });
-      break;
-    }
-
-    // ── t5: Payout card ─────────────────────────────────────────────────────
-    case 't5': {
-      const customer = await breezeApi.createCustomer({
-        email: `bot-t5-${Date.now()}@test.breeze.cash`, referenceId: `bot-t5-${Date.now()}`,
-        firstName: 'Bot', lastName: 'Tester',
-      });
-      log(`  → customer ${customer.id} created`);
-      const payoutPage = await breezeApi.createPayoutPage({
-        customerId: customer.id, amount: 10000, currency: 'USD',
-        clientReferenceId: `bot-t5-${Date.now()}`,
-      });
-      const payoutUrl = process.env.PAYOUT_URL ?? `${appUrl.replace('/checkout', '/payout')}`;
-      await page.goto(`${payoutUrl}?pageId=${payoutPage.id}`);
-      log(`  → filling payout card ${CARDS.payoutVisa.number}`);
-      const frame = page.frameLocator(SEL.iframe);
-      await frame.locator('[data-testid="card-number"], input[name="cardNumber"]').fill(CARDS.payoutVisa.number);
-      await frame.locator('button[type="submit"]').click();
-      await breezeApi.advancePayoutStatus(payoutPage.id, 'confirm');
-      await breezeApi.advancePayoutStatus(payoutPage.id, 'release');
-      await page.waitForSelector('text=/payout complete|withdrawal successful|funds sent/i', { timeout: 20_000 });
-      break;
-    }
-
-    // ── t6: Payout status check ─────────────────────────────────────────────
+    // ── 3DS: Amex US ───────────────────────────────────────────────────────
     case 't6': {
-      const customer = await breezeApi.createCustomer({
-        email: `bot-t6-${Date.now()}@test.breeze.cash`, referenceId: `bot-t6-${Date.now()}`,
-      });
-      const payoutPage = await breezeApi.createPayoutPage({
-        customerId: customer.id, amount: 5000, currency: 'USD',
-      });
-      log(`  → payout page ${payoutPage.id} created`);
-      await breezeApi.advancePayoutStatus(payoutPage.id, 'confirm');
-      await breezeApi.advancePayoutStatus(payoutPage.id, 'release');
-      const status = await breezeApi.getPayoutPageStatus(payoutPage.id);
-      if (status !== 'COMPLETED') throw new Error(`Expected COMPLETED, got ${status}`);
-      log(`  ✓ payout status: ${status}`, 'pass');
+      await fillBreezeCard(page, CARDS.amex3dsUS, log);
+      await complete3DS(page, log);
+      await page.waitForSelector(SEL.success, { timeout: 30_000 });
+      log('  ✓ success after Amex 3DS', 'pass');
       break;
     }
 
-    // ── t7: Customer + KYC ──────────────────────────────────────────────────
+    // ── 3DS: Mastercard FR ──────────────────────────────────────────────────
     case 't7': {
-      const email = `bot-t7-${Date.now()}@test.breeze.cash`;
-      const customer = await breezeApi.createCustomer({
-        email, referenceId: `bot-t7-${Date.now()}`, firstName: 'Bot', lastName: 'Tester',
-      });
-      log(`  → customer created: ${customer.id}`);
-      const kycUrl = `${appUrl.replace('/checkout', '/kyc')}?customerId=${customer.id}`;
-      await page.goto(kycUrl);
-      await page.waitForSelector('input[name="firstName"], input[placeholder*="first" i]', { timeout: 15_000 });
-      await page.locator('input[name="firstName"]').fill('Bot');
-      await page.locator('input[name="lastName"]').fill('Tester');
-      await page.locator('input[name="dateOfBirth"], input[type="date"]').fill('1990-01-15');
-      await page.locator('input[name="taxId"], input[name="ssn"]').fill('123456789');
-      await page.locator('button[type="submit"]').click();
-      await page.waitForSelector('text=/kyc submitted|identity verified|verification complete/i', { timeout: 20_000 });
+      await fillBreezeCard(page, CARDS.mcFR3ds, log);
+      await complete3DS(page, log);
+      await page.waitForSelector(SEL.success, { timeout: 30_000 });
+      log('  ✓ success after FR 3DS', 'pass');
       break;
     }
 
-    // ── t8: Payment expired ─────────────────────────────────────────────────
+    // ── Payout: push-to-card ────────────────────────────────────────────────
     case 't8': {
-      const { id: pageId, clientSecret } = await breezeApi.createPaymentPage({
-        amount: 5000, currency: 'USD', clientReferenceId: `bot-t8-${Date.now()}`,
-      });
-      await page.goto(`${appUrl}?pageId=${pageId}&clientSecret=${clientSecret}`);
-      await breezeApi.expirePaymentPage(pageId);
-      log('  → page expired via API');
-      await page.waitForSelector(SEL.expired, { timeout: 15_000 });
-      const status = await breezeApi.getPaymentPageStatus(pageId);
-      if (status !== 'EXPIRED') throw new Error(`Expected EXPIRED, got ${status}`);
+      log(`  → filling payout card ${CARDS.payoutVisa.number}`);
+      // Payout iframe uses the same Breeze iframe selector
+      const frame = page.frameLocator(SEL.iframe);
+      await frame.locator(SEL.cardNumber).waitFor({ timeout: 20_000 });
+      await frame.locator(SEL.cardNumber).fill(CARDS.payoutVisa.number);
+      // Expiry may or may not be required for push-to-card
+      const expiryField = frame.locator(SEL.expiry);
+      if (await expiryField.count() > 0) await expiryField.first().fill('12/29');
+      await frame.locator(SEL.submit).click();
+      await page.waitForSelector(SEL.payoutDone, { timeout: 30_000 });
+      log('  ✓ payout completion state visible', 'pass');
       break;
     }
 
     default:
-      throw new Error(`Unknown test ID: ${testId}`);
+      throw new Error(`Unknown test ID: ${test.id}`);
   }
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
+
+type LogFn = (msg: string, level?: 'info' | 'pass' | 'fail' | 'warn' | 'dim') => void;
+
 async function fillBreezeCard(
   page: import('playwright-core').Page,
   card: { number: string; cvv: string; expiry: string; zip: string },
-  log: (msg: string) => void,
+  log: LogFn,
 ): Promise<void> {
-  const frame = page.frameLocator('iframe[src*="breeze"]');
+  const frame = page.frameLocator(SEL.iframe);
+
+  log('  → waiting for Breeze iframe…');
   await frame.locator(SEL.cardNumber).waitFor({ timeout: 20_000 });
-  log('  → Breeze iframe ready, filling card…');
+
+  log(`  → filling card ${card.number}`);
   await frame.locator(SEL.cardNumber).fill(card.number);
   await frame.locator(SEL.expiry).fill(card.expiry);
   await frame.locator(SEL.cvv).fill(card.cvv);
+
+  // Zip is optional depending on merchant configuration
   const zipField = frame.locator(SEL.zip);
-  if (await zipField.count() > 0) await zipField.first().fill(card.zip);
+  if (await zipField.count() > 0) {
+    await zipField.first().fill(card.zip);
+  }
+
+  log('  → submitting…');
   await frame.locator(SEL.submit).click();
 }
 
 async function complete3DS(
   page: import('playwright-core').Page,
-  log: (msg: string) => void,
+  log: LogFn,
 ): Promise<void> {
   log('  → waiting for 3DS simulator…');
   const threeDsFrame = page.frameLocator(SEL.threeds);
   await threeDsFrame.locator(SEL.threedsPass).waitFor({ timeout: 20_000 });
   await threeDsFrame.locator(SEL.threedsPass).fill(THREE_DS_PASSWORD);
   await threeDsFrame.locator('button[type="submit"]').click();
-  log(`  → 3DS password entered: ${THREE_DS_PASSWORD}`);
+  log(`  → entered 3DS password (${THREE_DS_PASSWORD})`);
+}
+
+async function stopAndUpload(opts: {
+  recording: boolean;
+  cdpSession: Awaited<ReturnType<import('playwright-core').BrowserContext['newCDPSession']>> | null;
+  runFolderId: string;
+  page: import('playwright-core').Page;
+  filename: string;
+  emit: (e: SSEEvent) => void;
+  testId: string;
+}): Promise<{ driveLink?: string; driveFileId?: string }> {
+  const { recording, cdpSession, runFolderId, filename, emit, testId } = opts;
+  if (!recording || !cdpSession || !runFolderId) return {};
+
+  try {
+    const response = await cdpSession.send('Browserless.stopRecording') as { value: string };
+    const videoBuffer = Buffer.from(response.value, 'binary');
+    const mb = (videoBuffer.length / 1024 / 1024).toFixed(1);
+    emit({ type: 'log', testId, message: `  → uploading ${mb} MB to Drive…`, level: 'dim' });
+    const upload = await uploadRecording({ buffer: videoBuffer, filename, folderId: runFolderId });
+    emit({ type: 'log', testId, message: `  → Drive upload complete ✓`, level: 'pass' });
+    return { driveLink: upload.webViewLink, driveFileId: upload.fileId };
+  } catch (e) {
+    emit({ type: 'log', testId, message: `  ⚠ Drive upload failed: ${(e as Error).message}`, level: 'warn' });
+    return {};
+  }
+}
+
+function slugify(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40);
 }

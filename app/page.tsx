@@ -135,6 +135,7 @@ const var_radius_lg = 'var(--radius-lg)' as unknown as number;
 // ── Main Page ─────────────────────────────────────────────────────────────────
 export default function Home() {
   const [appUrl, setAppUrl]       = useState('');
+  const [payoutUrl, setPayoutUrl] = useState('');
   const [suite, setSuite]         = useState<SuiteFilter>('all');
   const [videoMode, setVideoMode] = useState<VideoMode>('always');
   const [authOn, setAuthOn]       = useState(false);
@@ -178,7 +179,9 @@ export default function Home() {
     setLogs([{ time: ts(), msg: `Starting run → ${appUrl}`, level: 'info' }]);
 
     const config: RunConfig = {
-      appUrl: appUrl.trim(), suite, videoMode,
+      appUrl: appUrl.trim(),
+      ...(payoutUrl.trim() ? { payoutUrl: payoutUrl.trim() } : {}),
+      suite, videoMode,
       ...(authOn && siteUser ? { siteUser, sitePassword: sitePass } : {}),
     };
 
@@ -383,6 +386,20 @@ export default function Home() {
           </div>
         )}
 
+        {/* Payout URL — optional, only shown when payout suite selected */}
+        {(suite === 'all' || suite === 'payout') && (
+          <div className="fade-in" style={{ marginBottom: 8 }}>
+            <input
+              type="url"
+              value={payoutUrl}
+              onChange={e => setPayoutUrl(e.target.value)}
+              placeholder="Payout page URL (optional — defaults to checkout URL)"
+              disabled={running}
+              style={{ fontFamily: 'var(--mono)' }}
+            />
+          </div>
+        )}
+
         {/* Config grid */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: '1.5rem' }}>
           <div style={{ background: 'var(--bg-2)', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '10px 12px' }}>
@@ -391,7 +408,6 @@ export default function Home() {
               <option value="all">All flows</option>
               <option value="payin">Payin only</option>
               <option value="payout">Payout only</option>
-              <option value="kyc">KYC + Customer</option>
               <option value="3ds">3DS flows only</option>
             </select>
           </div>
