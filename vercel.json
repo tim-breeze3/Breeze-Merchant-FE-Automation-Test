@@ -1,0 +1,23 @@
+{
+  "framework": "nextjs",
+  "buildCommand": "next build",
+  "outputDirectory": ".next",
+  "functions": {
+    "app/api/run/route.ts": {
+      "maxDuration": 300
+    }
+  },
+  "env": [
+    "BROWSERLESS_TOKEN",
+    "BREEZE_API_KEY",
+    "BREEZE_WEBHOOK_SECRET",
+    "GOOGLE_SERVICE_ACCOUNT_JSON",
+    "GOOGLE_DRIVE_FOLDER_ID",
+    "SITE_USER",
+    "SITE_PASSWORD",
+    "LOGIN_URL",
+    "LOGIN_USER_SELECTOR",
+    "LOGIN_PASS_SELECTOR",
+    "LOGIN_SUBMIT_SELECTOR"
+  ]
+}
